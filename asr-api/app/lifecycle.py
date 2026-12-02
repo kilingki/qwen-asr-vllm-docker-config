@@ -39,19 +39,36 @@ class ModelWorker(Protocol):
 
     async def stop(self) -> None: ...
 
-    def is_alive(self) -> bool: ...
+    def is_alive(self) -> bool | None:
+        """False only if no process is left, None if that cannot be checked."""
+        ...
 
 
 def _group_alive(pid: int) -> bool | None:
+    """Whether a process of this group or session can still own GPU memory.
+
+    Zombies own nothing, and killpg(pid, 0) cannot tell them apart.
+    """
+    unknown = False
     try:
-        os.killpg(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+        names = os.listdir("/proc")
     except OSError:
         return None
-    return True
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", encoding="utf-8", errors="replace") as stat:
+                fields = stat.read().rsplit(")", 1)[1].split()
+            state, group, session = fields[0], int(fields[2]), int(fields[3])
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except (OSError, IndexError, ValueError):
+            unknown = True
+            continue
+        if pid in (group, session) and state not in ("Z", "X", "x"):
+            return True
+    return None if unknown else False
 
 
 class QwenServeWorker:
@@ -59,50 +76,54 @@ class QwenServeWorker:
         self._proc: asyncio.subprocess.Process | None = None
         self._pid: int | None = None
 
-    def is_alive(self) -> bool:
-        if self._proc is not None and self._proc.returncode is None:
-            return True
+    def is_alive(self) -> bool | None:
         if self._pid is None:
             return False
-        alive = _group_alive(self._pid)
-        return alive is True
+        return _group_alive(self._pid)
+
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
 
     async def start(self) -> None:
-        if self.is_alive():
-            await self._wait_until_models()
-            return
-        self._proc = await asyncio.create_subprocess_exec(
-            "qwen-asr-serve",
-            ASR_MODEL_PATH,
-            "--host",
-            QWEN_ASR_INTERNAL_HOST,
-            "--port",
-            str(QWEN_ASR_INTERNAL_PORT),
-            "--served-model-name",
-            ASR_MODEL,
-            "--gpu-memory-utilization",
-            ASR_GPU_MEMORY_UTILIZATION,
-            "--max-model-len",
-            str(ASR_MAX_MODEL_LEN),
-            "--generation-config",
-            ASR_GENERATION_CONFIG,
-            start_new_session=True,
-        )
-        self._pid = self._proc.pid
         try:
+            if self.is_alive() is not False:
+                raise WorkerFailure("a previous worker may still be running", "unknown")
+            self._proc = await asyncio.create_subprocess_exec(
+                "qwen-asr-serve",
+                ASR_MODEL_PATH,
+                "--host",
+                QWEN_ASR_INTERNAL_HOST,
+                "--port",
+                str(QWEN_ASR_INTERNAL_PORT),
+                "--served-model-name",
+                ASR_MODEL,
+                "--gpu-memory-utilization",
+                ASR_GPU_MEMORY_UTILIZATION,
+                "--max-model-len",
+                str(ASR_MAX_MODEL_LEN),
+                "--generation-config",
+                ASR_GENERATION_CONFIG,
+                start_new_session=True,
+            )
+            self._pid = self._proc.pid
             await self._wait_until_models()
-        except WorkerFailure:
-            raise
         except Exception as exc:
-            residency = "resident" if self.is_alive() else "not_resident"
-            raise WorkerFailure(str(exc), residency) from exc
+            raise WorkerFailure(str(exc), await self._discard()) from exc
+
+    async def _discard(self) -> str:
+        """Stop what a failed start left behind and report what is left."""
+        try:
+            await self.stop()
+        except WorkerFailure as exc:
+            return exc.residency
+        return "not_resident"
 
     async def stop(self) -> None:
         proc = self._proc
         pid = self._pid
         if proc is None and pid is None:
             return
-        if not self.is_alive():
+        if self.is_alive() is False:
             self._proc = None
             self._pid = None
             return
@@ -116,7 +137,7 @@ class QwenServeWorker:
             self._proc = None
             self._pid = None
             return
-        residency = "resident" if self.is_alive() else "unknown"
+        residency = "resident" if self.is_alive() is True else "unknown"
         raise WorkerFailure("failed to release model", residency)
 
     def _signal_group(
@@ -150,12 +171,12 @@ class QwenServeWorker:
             if proc is not None and proc.returncode is None:
                 remaining = deadline - asyncio.get_running_loop().time()
                 if remaining <= 0:
-                    return not self.is_alive()
+                    return self.is_alive() is False
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=min(0.2, remaining))
                 except (TimeoutError, asyncio.TimeoutError):
                     pass
-            if not self.is_alive():
+            if self.is_alive() is False:
                 return True
             if asyncio.get_running_loop().time() >= deadline:
                 return False
@@ -169,7 +190,7 @@ class QwenServeWorker:
                 if self._proc is not None and self._proc.returncode is not None:
                     raise WorkerFailure(
                         f"qwen-asr-serve exited with status {self._proc.returncode}",
-                        "not_resident",
+                        "unknown",
                     )
                 try:
                     response = await client.get(url)
@@ -178,8 +199,7 @@ class QwenServeWorker:
                 except httpx.HTTPError:
                     pass
                 if asyncio.get_running_loop().time() >= deadline:
-                    residency = "unknown" if self.is_alive() else "not_resident"
-                    raise WorkerFailure("model did not become ready", residency)
+                    raise WorkerFailure("model did not become ready", "unknown")
                 await asyncio.sleep(0.5)
 
 
@@ -193,12 +213,27 @@ class Lifecycle:
         self._last_error: dict[str, str] | None = None
         self._operation: asyncio.Task[dict[str, Any]] | None = None
         self._status_fault: str | None = None
+        self._lost = False
 
     def install_worker(self, worker: ModelWorker) -> None:
         self._worker = worker
 
     def worker_alive(self) -> bool:
-        return self._worker.is_alive()
+        return self._worker.is_alive() is True
+
+    def _running(self) -> bool:
+        # A dead leader can leave its group alive, which is_alive() still reports.
+        return getattr(self._worker, "is_running", self._worker.is_alive)()
+
+    def _notice_lost_worker(self) -> None:
+        """A worker can die while nothing is being asked of it. Never restarts it."""
+        if self._state == "ready" and not self._running():
+            self._lost = True
+            self._state = "failed"
+            self._last_error = {"code": "WORKER_LOST", "message": "worker exited while ready"}
+        if self._state == "failed" and self._lost:
+            alive = self._worker.is_alive()
+            self._residency = {True: "resident", False: "not_resident", None: "unknown"}[alive]
 
     def fail_status(self, message: str = "status is unavailable") -> None:
         self._status_fault = message
@@ -207,10 +242,12 @@ class Lifecycle:
         async with self._lock:
             if self._status_fault is not None:
                 raise ControlError(500, "STATUS_FAILED", self._status_fault)
+            self._notice_lost_worker()
             return self._snapshot()
 
     async def load(self) -> dict[str, Any]:
         async with self._lock:
+            self._notice_lost_worker()
             if self._state == "ready":
                 return self._snapshot()
             if self._state == "loading" and self._operation is not None:
@@ -229,12 +266,14 @@ class Lifecycle:
                 )
             else:
                 self._state = "loading"
+                self._lost = False
                 task = asyncio.create_task(self._run_load())
                 self._operation = task
         return await self._await_operation(task)
 
     async def unload(self) -> dict[str, Any]:
         async with self._lock:
+            self._notice_lost_worker()
             if self._state == "unloading" and self._operation is not None:
                 task = self._operation
             elif self._state == "loading":
@@ -258,12 +297,14 @@ class Lifecycle:
                 return self._snapshot()
             else:
                 self._state = "unloading"
+                self._lost = False
                 task = asyncio.create_task(self._run_unload())
                 self._operation = task
         return await self._await_operation(task)
 
     async def try_admit(self) -> bool:
         async with self._lock:
+            self._notice_lost_worker()
             if self._state != "ready":
                 return False
             self._active += 1
@@ -275,7 +316,7 @@ class Lifecycle:
                 self._active -= 1
 
     async def shutdown(self) -> None:
-        if self.worker_alive():
+        if self._worker.is_alive() is not False:
             try:
                 await self._worker.stop()
             except WorkerFailure:
@@ -334,13 +375,13 @@ class Lifecycle:
             raise
         except Exception as exc:
             async with self._lock:
-                alive = False
+                alive: bool | None = False
                 try:
                     alive = self._worker.is_alive()
                 except Exception:
                     residency = "unknown"
                 else:
-                    residency = "resident" if alive else "unknown"
+                    residency = "resident" if alive is True else "unknown"
                 self._state = "failed"
                 self._residency = residency
                 self._last_error = {"code": "UNLOAD_FAILED", "message": str(exc)}

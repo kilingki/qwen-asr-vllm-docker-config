@@ -1,8 +1,11 @@
 import asyncio
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -23,6 +26,7 @@ install()
 
 from fastapi.testclient import TestClient
 
+from app import lifecycle as lifecycle_module
 from app import main as api
 from app.config import _get_model_path
 from app.lifecycle import ControlError, Lifecycle, WorkerFailure
@@ -569,6 +573,275 @@ class ControlLifecycleTest(unittest.TestCase):
         except ControlError as exc:
             return exc
         raise AssertionError("expected ControlError")
+
+
+# The fake worker is a small process without a GPU. The leader forks one child in
+# its own group, as vLLM does. argv: directory, leader action, child action.
+_FAKE_WORKER = """
+import os, signal, sys, time
+d, leader, child = sys.argv[1:4]
+pid = os.fork()
+if pid == 0:
+    if child == "stubborn":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    open(d + "/child", "w").write(str(os.getpid()))
+    if child == "exit":
+        os._exit(0)
+    time.sleep(60)
+    os._exit(0)
+while not os.path.exists(d + "/child") or not open(d + "/child").read():
+    time.sleep(0.01)
+if leader == "exit":
+    os._exit(3)
+if leader == "ready":
+    open(d + "/ready", "w").close()
+if leader == "wait_no_reap":
+    open(d + "/ready", "w").close()
+time.sleep(60)
+"""
+
+
+class RealProcessTest(unittest.TestCase):
+    """A1-A5: what the control API claims must match the processes."""
+
+    def run_case(self, scenario, leader="ready", child="stay", timeouts=(1.5, 0.6)) -> None:
+        async def body() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                self.dir = Path(tmp)
+                spawn = asyncio.create_subprocess_exec
+                self.mode = [leader, child]
+                self.spawned = []
+
+                async def fake_spawn(*_args, **kwargs):
+                    for name in ("child", "ready"):
+                        (self.dir / name).unlink(missing_ok=True)
+                    # The fake worker only uses the standard library.
+                    proc = await spawn(sys.executable, "-S", "-c", _FAKE_WORKER, tmp, *self.mode, **kwargs)
+                    self.spawned.append(proc.pid)
+                    return proc
+
+                case = self
+
+                class FakeHttp:
+                    def __init__(self, **_kwargs) -> None: ...
+
+                    async def __aenter__(self):
+                        return self
+
+                    async def __aexit__(self, *_args) -> None: ...
+
+                    async def get(self, _url):
+                        ready = (case.dir / "ready").exists()
+                        return unittest.mock.Mock(status_code=200 if ready else 503)
+
+                with unittest.mock.patch.multiple(
+                    lifecycle_module,
+                    LOAD_TIMEOUT_SECONDS=timeouts[0],
+                    WORKER_STOP_TIMEOUT_SECONDS=timeouts[1],
+                ), unittest.mock.patch.object(
+                    lifecycle_module.asyncio, "create_subprocess_exec", fake_spawn
+                ), unittest.mock.patch.object(lifecycle_module.httpx, "AsyncClient", FakeHttp):
+                    self.life = Lifecycle()
+                    try:
+                        await scenario()
+                    finally:
+                        for pid in self.spawned:
+                            try:
+                                os.killpg(pid, signal.SIGKILL)
+                            except (ProcessLookupError, PermissionError):
+                                pass
+
+        _run(body())
+
+    async def load_error(self) -> None:
+        with self.assertRaises(ControlError):
+            await self.life.load()
+
+    async def status(self) -> tuple[str, str]:
+        body = await self.life.status()
+        return body["state"], body["residency"]
+
+    async def until(self, want: tuple[str, str]) -> None:
+        for _ in range(60):
+            if await self.status() == want:
+                return
+            await asyncio.sleep(0.05)
+        self.assertEqual(await self.status(), want)
+
+    def members(self, pid: int) -> list[str]:
+        out = []
+        for stat in Path("/proc").glob("[0-9]*/stat"):
+            try:
+                fields = stat.read_text().rsplit(")", 1)[1].split()
+            except OSError:
+                continue
+            if int(fields[2]) == pid and fields[0] not in ("Z", "X"):
+                out.append(stat.parent.name)
+        return out
+
+    def test_a1_a2_leader_exit_during_load_leaves_nothing(self) -> None:
+        async def scenario() -> None:
+            await self.load_error()
+            self.assertEqual(await self.status(), ("failed", "not_resident"))
+            self.assertEqual(self.members(self.spawned[0]), [])
+            self.mode = ["ready", "stay"]
+            await self.life.load()
+            self.assertEqual(await self.status(), ("ready", "resident"))
+
+        self.run_case(scenario, leader="exit")
+
+    def test_a1_survivor_is_not_reported_as_gone(self) -> None:
+        async def scenario() -> None:
+            # The group cannot be signalled, so the child stays.
+            with unittest.mock.patch.object(
+                lifecycle_module.os, "killpg", side_effect=PermissionError("denied")
+            ):
+                await self.load_error()
+            state, residency = await self.status()
+            self.assertEqual(state, "failed")
+            self.assertIn(residency, ("resident", "unknown"))
+            await self.until(("failed", residency))
+            with self.assertRaises(ControlError):
+                await self.life.load()
+            await self.life.unload()
+            self.assertEqual(await self.status(), ("unloaded", "not_resident"))
+            self.assertEqual(self.members(self.spawned[0]), [])
+
+        self.run_case(scenario, leader="exit")
+
+    def test_a2_load_timeout_cleans_up(self) -> None:
+        async def scenario() -> None:
+            await self.load_error()
+            self.assertEqual(await self.status(), ("failed", "not_resident"))
+            self.assertEqual(self.members(self.spawned[0]), [])
+
+        self.run_case(scenario, leader="never", child="stubborn")
+
+    def test_a2_only_its_own_group_is_stopped(self) -> None:
+        async def scenario() -> None:
+            other = await asyncio.get_running_loop().run_in_executor(
+                None, lambda: subprocess.Popen(["sleep", "60"], start_new_session=True)
+            )
+            try:
+                await self.load_error()
+                self.assertIsNone(other.poll())
+            finally:
+                other.kill()
+                other.wait()
+
+        self.run_case(scenario, leader="exit")
+
+    def test_start_that_cannot_spawn(self) -> None:
+        async def scenario() -> None:
+            with unittest.mock.patch.object(
+                lifecycle_module.asyncio, "create_subprocess_exec", side_effect=FileNotFoundError("none")
+            ):
+                await self.load_error()
+            self.assertEqual(await self.status(), ("failed", "not_resident"))
+            await self.life.load()
+
+        self.run_case(scenario)
+
+    def test_a3_unknown_group_is_not_gone(self) -> None:
+        async def scenario() -> None:
+            await self.life.load()
+            with unittest.mock.patch.object(lifecycle_module, "_group_alive", return_value=None):
+                with self.assertRaises(ControlError):
+                    await self.life.unload()
+                self.assertEqual(await self.status(), ("failed", "unknown"))
+            await self.life.unload()
+            self.assertEqual(await self.status(), ("unloaded", "not_resident"))
+
+        self.run_case(scenario)
+
+    def test_a3_unreadable_proc_is_unknown(self) -> None:
+        group_alive = lifecycle_module._group_alive
+        with unittest.mock.patch.object(lifecycle_module.os, "listdir", side_effect=PermissionError("denied")), \
+                unittest.mock.patch.object(lifecycle_module.os, "killpg", side_effect=OSError("odd")):
+            self.assertIsNone(group_alive(os.getpid()))
+
+    def test_a4_zombie_does_not_count(self) -> None:
+        proc = subprocess.Popen(["true"], start_new_session=True)
+        try:
+            for _ in range(100):
+                if Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    break
+                time.sleep(0.01)
+            self.assertIs(lifecycle_module._group_alive(proc.pid), False)
+        finally:
+            proc.wait()
+
+    def test_a4_zombie_child_does_not_block_unload(self) -> None:
+        async def scenario() -> None:
+            await self.life.load()
+            await asyncio.wait_for(self.life.unload(), 10)
+            self.assertEqual(await self.status(), ("unloaded", "not_resident"))
+
+        self.run_case(scenario, leader="wait_no_reap", child="exit")
+
+    def test_a5_group_death_is_noticed(self) -> None:
+        async def scenario() -> None:
+            await self.life.load()
+            os.killpg(self.spawned[0], signal.SIGKILL)
+            await self.until(("failed", "not_resident"))
+            body = await self.life.status()
+            self.assertEqual(body["last_error"]["code"], "WORKER_LOST")
+            self.assertFalse(await self.life.try_admit())
+            self.assertEqual(len(self.spawned), 1)
+            await self.life.load()
+            self.assertEqual(await self.status(), ("ready", "resident"))
+
+        self.run_case(scenario)
+
+    def test_a5_orphan_is_not_gone_until_it_exits(self) -> None:
+        async def scenario() -> None:
+            await self.life.load()
+            os.kill(self.spawned[0], signal.SIGKILL)
+            for _ in range(60):
+                if (await self.status())[0] == "failed":
+                    break
+                await asyncio.sleep(0.05)
+            state, residency = await self.status()
+            self.assertEqual(state, "failed")
+            self.assertIn(residency, ("resident", "unknown"))
+            self.assertFalse(await self.life.try_admit())
+            with self.assertRaises(ControlError):
+                await self.life.load()
+            os.kill(int((self.dir / "child").read_text()), signal.SIGKILL)
+            await self.until(("failed", "not_resident"))
+
+        self.run_case(scenario)
+
+    def test_a5_orphan_can_be_unloaded(self) -> None:
+        async def scenario() -> None:
+            await self.life.load()
+            os.kill(self.spawned[0], signal.SIGKILL)
+            await asyncio.sleep(0.3)
+            await self.life.unload()
+            self.assertEqual(await self.status(), ("unloaded", "not_resident"))
+            self.assertEqual(self.members(self.spawned[0]), [])
+
+        self.run_case(scenario)
+
+    def test_a5_death_with_running_request(self) -> None:
+        async def scenario() -> None:
+            await self.life.load()
+            self.assertTrue(await self.life.try_admit())
+            os.killpg(self.spawned[0], signal.SIGKILL)
+            await self.until(("failed", "not_resident"))
+            self.assertEqual((await self.life.status())["active_requests"], 1)
+            await self.life.release()
+            self.assertEqual((await self.life.status())["active_requests"], 0)
+
+        self.run_case(scenario)
+
+    def test_shutdown_stops_the_worker(self) -> None:
+        async def scenario() -> None:
+            await self.life.load()
+            await self.life.shutdown()
+            self.assertEqual(self.members(self.spawned[0]), [])
+
+        self.run_case(scenario, child="stubborn")
 
 
 class PrepareScriptTest(unittest.TestCase):
